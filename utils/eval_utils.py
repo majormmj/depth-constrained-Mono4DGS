@@ -1,4 +1,5 @@
 import json
+import imageio
 import os
 
 import cv2
@@ -127,6 +128,8 @@ def eval_rendering(
     img_pred, img_gt, saved_frame_idx = [], [], []
     end_idx = len(frames) - 1 if iteration == "final" or "before_opt" else iteration
     psnr_array, ssim_array, lpips_array = [], [], []
+    depth_array = []
+    
     cal_lpips = LearnedPerceptualImagePatchSimilarity(
         net_type="alex", normalize=True
     ).to("cuda")
@@ -135,9 +138,10 @@ def eval_rendering(
             continue
         saved_frame_idx.append(idx)
         frame = frames[idx]
-        gt_image, _, _ = dataset[idx]
+        gt_image, gt_depth, _ = dataset[idx]
 
         rendering = render(frame, gaussians, pipe, background)["render"]
+        depth_render = render(frame, gaussians, pipe, background)["depth"]
         image = torch.clamp(rendering, 0.0, 1.0)
 
         gt = (gt_image.cpu().numpy().transpose((1, 2, 0)) * 255).astype(np.uint8)
@@ -148,21 +152,43 @@ def eval_rendering(
         pred = cv2.cvtColor(pred, cv2.COLOR_BGR2RGB)
         img_pred.append(pred)
         img_gt.append(gt)
+        
+        render_save_dir = os.path.join(save_dir, "renders", str(iteration))
+        gt_save_dir = os.path.join(save_dir, "gt", str(iteration))
+
+        os.makedirs(render_save_dir, exist_ok=True)
+        os.makedirs(gt_save_dir, exist_ok=True)
+
+        cv2.imwrite(
+            os.path.join(render_save_dir, f"{idx:05d}.png"),
+            pred
+        )
+
+        cv2.imwrite(
+            os.path.join(gt_save_dir, f"{idx:05d}.png"),
+            gt
+        )
 
         mask = gt_image > 0
 
         psnr_score = psnr((image[mask]).unsqueeze(0), (gt_image[mask]).unsqueeze(0))
         ssim_score = ssim((image).unsqueeze(0), (gt_image).unsqueeze(0))
         lpips_score = cal_lpips((image).unsqueeze(0), (gt_image).unsqueeze(0))
+        gt_depth = torch.tensor(gt_depth).float().cuda()
+        if len(gt_depth.shape) == 2:
+            gt_depth = gt_depth.unsqueeze(0)
+        depth_rmse = torch.sqrt(torch.mean((depth_render - gt_depth.cuda()) ** 2))      
 
         psnr_array.append(psnr_score.item())
         ssim_array.append(ssim_score.item())
         lpips_array.append(lpips_score.item())
+        depth_array.append(depth_rmse.item())
 
     output = dict()
     output["mean_psnr"] = float(np.mean(psnr_array))
     output["mean_ssim"] = float(np.mean(ssim_array))
     output["mean_lpips"] = float(np.mean(lpips_array))
+    output["mean_depth_rmse"] = float(np.mean(depth_array))
 
     Log(
         f'mean psnr: {output["mean_psnr"]}, ssim: {output["mean_ssim"]}, lpips: {output["mean_lpips"]}',

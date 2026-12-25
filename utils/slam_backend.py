@@ -2,6 +2,7 @@ import random
 import time
 
 import torch
+import numpy as np
 import torch.multiprocessing as mp
 from tqdm import tqdm
 
@@ -330,18 +331,51 @@ class BackEnd(mp.Process):
             render_pkg = render(
                 viewpoint_cam, self.gaussians, self.pipeline_params, self.background
             )
+            # print(render_pkg.keys())
             image, visibility_filter, radii = (
                 render_pkg["render"],
                 render_pkg["visibility_filter"],
                 render_pkg["radii"],
             )
+            depth_render = render_pkg["depth"]
 
             gt_image = viewpoint_cam.original_image.cuda()
+            #gt_depth = viewpoint_cam.depth.cuda()
+            gt_depth = torch.from_numpy(viewpoint_cam.depth).float().cuda()
+            if len(gt_depth.shape) == 2:   
+                gt_depth = gt_depth.unsqueeze(0)
             Ll1 = l1_loss(image, gt_image)
-            loss = (1.0 - self.opt_params.lambda_dssim) * (
-                Ll1
-            ) + self.opt_params.lambda_dssim * (1.0 - ssim(image, gt_image))
+            #loss = (1.0 - self.opt_params.lambda_dssim) * (
+            #    Ll1
+            #) + self.opt_params.lambda_dssim * (1.0 - ssim(image, gt_image))
+            rgb_loss = (
+                (1.0 - self.opt_params.lambda_dssim) * Ll1
+                + self.opt_params.lambda_dssim * (1.0 - ssim(image, gt_image))
+            )
+
+            # depth supervision
+            depth_render = render_pkg["depth"]
+            #gt_depth = viewpoint_cam.depth.cuda()
+            gt_depth = torch.from_numpy(viewpoint_cam.depth).float().cuda()
+
+            if len(gt_depth.shape) == 2:   
+                gt_depth = gt_depth.unsqueeze(0)
+
+            # normalize depth
+            depth_render = depth_render / (depth_render.max() + 1e-8)
+            gt_depth = gt_depth / (gt_depth.max() + 1e-8)
+
+            depth_loss = torch.abs(
+                depth_render - gt_depth
+            ).mean()
+
+            lambda_depth = 0.5
+
+            loss = rgb_loss + lambda_depth * depth_loss
             loss.backward()
+            depth_rmse = torch.sqrt(torch.mean((depth_render - gt_depth.cuda()) ** 2))
+            depth_array = []
+            depth_array.append(depth_rmse.item())
             with torch.no_grad():
                 self.gaussians.max_radii2D[visibility_filter] = torch.max(
                     self.gaussians.max_radii2D[visibility_filter],
